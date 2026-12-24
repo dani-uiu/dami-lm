@@ -152,7 +152,8 @@ def evaluate(model, val_root: Path, sources: list[str], T: int, device: str, bat
         for i in range(0, n_seq, batch):
             j = min(n_seq, i + batch)
             chunk = torch.from_numpy(np.stack([data[k * T : k * T + T + 1] for k in range(i, j)])).to(device)
-            with torch.autocast("cuda" if "cuda" in str(device) else "cpu", dtype=torch.bfloat16):
+            # en CPU sin instrucciones bf16, el autocast bf16 es mucho más lento que fp32
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled="cuda" in str(device)):
                 loss = model(chunk[:, :-1], chunk[:, 1:], reduction="sum", loss_chunk=4096)
             nats += float(loss)
             ntok += chunk[:, 1:].numel()

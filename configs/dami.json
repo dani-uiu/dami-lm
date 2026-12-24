@@ -27,5 +27,7 @@
   "loss_chunk": 0,
   "grad_checkpoint": false,
   "compile": false,
+  "qat_start_step": 34180,
+  "qat_group": 128,
   "seed": 1
 }

@@ -19,6 +19,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from torch.func import functional_call
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from data import MixtureLoader, evaluate  # noqa: E402
@@ -26,6 +27,19 @@ from model import LM, ModelConfig, count_parameters  # noqa: E402
 
 DATA_ROOT = Path(os.environ.get("LM_DATA", r"F:\Proyectos\lm-data"))
 REPO = Path(__file__).resolve().parents[1]
+
+
+def fake_quant(w: torch.Tensor, group: int) -> torch.Tensor:
+    """int4 simétrico por grupos en el forward; en el backward pasa el gradiente tal cual (straight-through).
+
+    Entrenamiento consciente de cuantización (plan, sección 8.3): el modelo aprende con los pesos que
+    tendrá al exportarse, así la pérdida del archivo int4 queda cerca de la del modelo sin cuantizar.
+    """
+    o, i = w.shape
+    g = w.reshape(o, i // group, group)
+    scale = (g.detach().abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / 7.0).half().float()  # escala fp16, como al exportar
+    q = (torch.round(g / scale).clamp(-8, 7) * scale).reshape(o, i)
+    return w + (q - w).detach()
 
 
 def lr_at(step: int, cfg: dict, total: int, decay_start: int) -> float:
@@ -127,6 +141,10 @@ def main():
                      "rng_np": np.random.get_state(), "rng_torch": torch.get_rng_state(),
                      "rng_cuda": torch.cuda.get_rng_state()}, ckpt_dir / name)
 
+    # QAT opcional: "qat_start_step" (paso desde el que se entrena con pesos falsamente cuantizados)
+    qat_start, qat_group = cfg.get("qat_start_step"), cfg.get("qat_group", 128)
+    if qat_start is not None:
+        print(f"QAT int4 (grupos de {qat_group}) desde el paso {qat_start}", flush=True)
     ema, t_last_ck, t0, tok_since, last_val = None, time.time(), time.time(), 0, {}
     in_decay = step >= decay_start
     loader.set_weights(cfg["mix_decay"] if in_decay else cfg["mix_stable"])
@@ -141,10 +159,15 @@ def main():
             g["lr"] = lr
         ts = time.time()
         loss_acc = 0.0
+        qat = qat_start is not None and step >= qat_start
         for _ in range(accum):
             x, y = loader.batch(cfg["micro_batch"], device)
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                loss = fwd(x, y, loss_chunk=cfg.get("loss_chunk", 0)) / accum
+                if qat:
+                    params = {n: fake_quant(p, qat_group) if p.dim() == 2 else p for n, p in model.named_parameters()}
+                    loss = functional_call(fwd, params, (x, y), {"loss_chunk": cfg.get("loss_chunk", 0)}) / accum
+                else:
+                    loss = fwd(x, y, loss_chunk=cfg.get("loss_chunk", 0)) / accum
             loss.backward()
             loss_acc += loss.detach()
         gn = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg["grad_clip"])

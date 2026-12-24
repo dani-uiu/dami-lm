@@ -1,7 +1,7 @@
 """Exportación int4 simétrica por grupos (plan, sección 8) y carga del archivo exportado.
 
 Cada matriz W (salida x entrada; el embedding es vocab x d) se agrupa en bloques de `group` valores
-consecutivos a lo largo de la dimensión de entrada. Por grupo: escala fp16 = max|w| / 7 y
+consecutivos a lo largo de la dimensión de entrada. Por grupo: escala fp16 (la de menor error entre alpha * max|w| / 7, alpha de 0.5 a 1) y
 q = round(w / escala) en [-8, 7]. Se guardan dos valores por byte (q + 8 en cada nibble).
 Las normas RMSNorm se guardan en fp16 sin cuantizar.
 
@@ -19,11 +19,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from model import LM, ModelConfig  # noqa: E402
 
 
-def quantize_tensor(w: torch.Tensor, group: int) -> dict:
+def quantize_tensor(w: torch.Tensor, group: int, search: bool = True) -> dict:
+    """search=True: por grupo prueba escalas alpha * max|w| / 7 (alpha de 0.50 a 1.00) y se queda con la de
+    menor error cuadrático; recortar los valores extremos suele perder menos que gastar niveles en ellos.
+    El formato del archivo no cambia (sigue siendo una escala fp16 por grupo)."""
     out_f, in_f = w.shape
     assert in_f % group == 0, (w.shape, group)
     g = w.float().reshape(out_f, in_f // group, group)
-    scale = (g.abs().amax(dim=-1, keepdim=True) / 7.0).clamp(min=1e-8)
+    amax = g.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
+    scale = (amax / 7.0).half().float()
+    if search:
+        best = ((torch.round(g / scale).clamp(-8, 7) * scale - g) ** 2).sum(-1, keepdim=True)
+        for alpha in torch.linspace(0.5, 0.98, 25).tolist():
+            sc = (alpha * amax / 7.0).half().float().clamp(min=1e-8)
+            err = ((torch.round(g / sc).clamp(-8, 7) * sc - g) ** 2).sum(-1, keepdim=True)
+            better = err < best
+            scale, best = torch.where(better, sc, scale), torch.where(better, err, best)
     q = torch.round(g / scale).clamp(-8, 7).to(torch.int16) + 8  # 0..15
     q = q.reshape(out_f, in_f).to(torch.uint8)
     packed = (q[:, 0::2] | (q[:, 1::2] << 4)).contiguous()
@@ -41,12 +52,12 @@ def dequantize_tensor(d: dict) -> torch.Tensor:
 
 
 def export(model_state: dict, cfg: dict, name: str, version: str, tokenizer: str, group: int,
-           embed_group: int) -> dict:
+           embed_group: int, search: bool = True) -> dict:
     tensors, groups = {}, {}
     for k, v in model_state.items():
         if v.dim() == 2:
             gs = embed_group if k.startswith("embed") else group
-            tensors[k] = quantize_tensor(v, gs)
+            tensors[k] = quantize_tensor(v, gs, search)
             groups[k] = gs
         else:
             tensors[k] = v.to(torch.float16).contiguous()
@@ -72,9 +83,12 @@ def main():
     ap.add_argument("--tokenizer", required=True)
     ap.add_argument("--group", type=int, default=128)
     ap.add_argument("--embed-group", type=int, default=128)
+    ap.add_argument("--no-search", action="store_true",
+                    help="escala = max|w|/7 sin búsqueda (la misma que usa el QAT al entrenar)")
     a = ap.parse_args()
     ck = torch.load(a.ckpt, map_location="cpu", weights_only=False)
-    blob = export(ck["model"], ck["config"]["model"], a.name, a.version, a.tokenizer, a.group, a.embed_group)
+    blob = export(ck["model"], ck["config"]["model"], a.name, a.version, a.tokenizer, a.group, a.embed_group,
+                  search=not a.no_search)
     blob["trained_step"] = ck["step"]
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
