@@ -6,7 +6,7 @@
   "tok_dir": "tok16k",
   "model": {"vocab_size": 16384, "d_model": 896, "n_layers": 11, "n_heads": 14, "n_kv_heads": 2,
             "hidden": 2816, "context": 1024},
-  "target_tokens": 5800000000,
+  "target_tokens": 8000000000,
   "floor_tokens": 3500000000,
   "batch_seqs": 32,
   "micro_batch": 8,
@@ -27,7 +27,7 @@
   "loss_chunk": 0,
   "grad_checkpoint": false,
   "compile": false,
-  "qat_start_step": 141602,
+  "qat_start_step": 195313,
   "qat_group": 128,
   "seed": 1
 }
